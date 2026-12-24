@@ -1,3 +1,9 @@
+> **Moved to [`adonm/blood-web`](https://github.com/adonm/blood-web):** This package is now maintained inside the unified 10-package `blood-web` workspace at `pkg/paint`.
+>
+> ```sh
+> blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/paint
+> ```
+
 # blood-paint (`paint`)
 
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zero FFI) CSS **display-list builder**, box/border/gradient/shadow/outline/clip/scroll/opacity/transform painter, **Canvas2D** command emitter, single-pass clip- & transform-aware hit-tester, and **SVG rasterizer** (`namespace paint`) built on [`adonm/blood-html`](https://github.com/adonm/blood-html), [`adonm/blood-css`](https://github.com/adonm/blood-css), [`adonm/blood-layout`](https://github.com/adonm/blood-layout), and Blood's built-in `svg` package.
