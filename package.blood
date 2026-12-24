@@ -1,0 +1,26 @@
+/// `paint`: pure-Blood CSS display-list builder, box/border/shadow/clip/scroll/opacity
+/// painter, Canvas2D command recorder, hit-tester, and SVG rasterizer over `blood-layout`.
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "paint"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep {
+            name: "html"
+            source: .Git { url: "https://github.com/adonm/blood-html.git", tag: "v0.3.0" }
+        }
+        Dep {
+            name: "css"
+            source: .Git { url: "https://github.com/adonm/blood-css.git", tag: "v0.4.0" }
+        }
+        Dep {
+            name: "layout"
+            source: .Git { url: "https://github.com/adonm/blood-layout.git", tag: "v0.6.1" }
+        }
+        Dep {
+            name: "svg"
+            source: .Blood
+        }
+    ]
+}
