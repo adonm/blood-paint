@@ -1888,3 +1888,569 @@ test "all-prop-001 BiDi rtl override paints identically to WPT reference" {
 
 
 
+
+test "parse_paint_color and parse_paint_color_for_scheme support full CSS Color 4 and 5" {
+    let fb = css.Rgba { r: 1, g: 2, b: 3, a: 4 }
+    let cur = css.Rgba.rgb(20, 140, 220)
+
+    // CSS Color 4/5 spaces via blood-css delegation
+    let oklch_c = parse_paint_color("oklch(0.62 0.25 29)", fb)
+    assert oklch_c != fb
+    assert oklch_c.r > 200 && oklch_c.a == 255
+
+    let oklab_c = parse_paint_color("oklab(0.7 -0.1 0.1 / 0.5)", fb)
+    assert oklab_c != fb
+    assert oklab_c.a >= 126 && oklab_c.a <= 130
+
+    let lab_c = parse_paint_color("lab(55% 40 30)", fb)
+    assert lab_c != fb && lab_c.a == 255
+
+    let lch_c = parse_paint_color("lch(60% 50 140)", fb)
+    assert lch_c != fb && lch_c.a == 255
+
+    let hsl_c = parse_paint_color("hsl(120 100% 50% / 0.5)", fb)
+    assert hsl_c.r == 0 && hsl_c.g == 255 && hsl_c.b == 0
+    assert hsl_c.a >= 126 && hsl_c.a <= 130
+
+    let hwb_c = parse_paint_color("hwb(240 0% 0%)", fb)
+    assert hwb_c == css.Rgba.rgb(0, 0, 255)
+
+    let hex4 = parse_paint_color("#0f08", fb)
+    assert hex4 == css.Rgba { r: 0, g: 255, b: 0, a: 0x88 }
+
+    // color-mix()
+    let mixed = parse_paint_color("color-mix(in srgb, red 50%, blue 50%)", fb)
+    assert mixed.r >= 126 && mixed.r <= 129
+    assert mixed.g == 0
+    assert mixed.b >= 126 && mixed.b <= 129
+
+    // light-dark() responds to dark_mode flag
+    let ld_light = parse_paint_color_for_scheme("light-dark(#ffffff, #111111)", cur, false, fb)
+    let ld_dark = parse_paint_color_for_scheme("light-dark(#ffffff, #111111)", cur, true, fb)
+    assert ld_light == css.Rgba.rgb(255, 255, 255)
+    assert ld_dark == css.Rgba.rgb(0x11, 0x11, 0x11)
+
+    // currentColor standalone and inside color-mix()
+    assert parse_paint_color_for_scheme("currentColor", cur, false, fb) == cur
+    let cur_mixed = parse_paint_color_for_scheme("color-mix(in srgb, currentColor 50%, white 50%)", cur, false, fb)
+    assert cur_mixed != fb
+    assert cur_mixed.r > cur.r && cur_mixed.g > cur.g && cur_mixed.b > cur.b
+
+    // Invalid inputs cleanly return .None / fallback
+    assert resolve_paint_color("not-a-color", cur, false).is_none()
+    assert parse_paint_color_for_scheme("invalid()", cur, true, fb) == fb
+}
+
+test "linear-gradient and radial-gradient parsers, sampling, and rich display list ops" {
+    let cur = css.Rgba.rgb(255, 255, 255)
+
+    // Linear gradient with keyword direction and auto-distributed intermediate stop
+    let .Some(lg1) = parse_linear_gradient("linear-gradient(to right, #ff0000, #00ff00, #0000ff)", cur, false) else {
+        assert false
+        return
+    }
+    assert lg1.angle_deg == 90.0
+    assert !lg1.repeating
+    assert lg1.stops.len() == 3
+    assert lg1.stops[0].position == 0.0
+    assert lg1.stops[1].position > 0.49 && lg1.stops[1].position < 0.51
+    assert lg1.stops[2].position == 1.0
+    assert sample_gradient_stops(lg1.stops, 0.0, false) == css.Rgba.rgb(255, 0, 0)
+    assert sample_gradient_stops(lg1.stops, 0.5, false) == css.Rgba.rgb(0, 255, 0)
+    assert sample_gradient_stops(lg1.stops, 1.0, false) == css.Rgba.rgb(0, 0, 255)
+    assert gradient_fallback_color(lg1.stops) == css.Rgba.rgb(0, 255, 0)
+
+    // Angle units (turn, deg) and repeating-linear-gradient + Color 4 stops
+    let .Some(lg2) = parse_linear_gradient("repeating-linear-gradient(0.25turn, oklch(0.6 0.2 30) 0%, #0000ff 50%)", cur, false) else {
+        assert false
+        return
+    }
+    assert lg2.repeating
+    assert lg2.angle_deg == 90.0
+    assert lg2.stops.len() == 2
+    let rep_wrap = sample_gradient_stops(lg2.stops, 0.75, true)
+    let rep_mid = sample_gradient_stops(lg2.stops, 0.25, true)
+    assert rep_wrap == rep_mid
+
+    // Radial gradient with shape + position
+    let .Some(rg) = parse_radial_gradient("radial-gradient(circle at 25% 75%, #ffffff 0%, #1e40af 100%)", cur, false) else {
+        assert false
+        return
+    }
+    assert rg.cx_pct == 25.0
+    assert rg.cy_pct == 75.0
+    assert rg.stops.len() == 2
+
+    // Full rich HTML -> DisplayList with LinearGradientRect and RadialGradientRect
+    let markup = """
+        <!doctype html>
+        <html><head><style>
+            .hero {
+                background-image: linear-gradient(135deg, #2563eb 0%, #9333ea 100%);
+                border-radius: 12px;
+                padding: 16px;
+            }
+            .glow {
+                background: radial-gradient(circle at center, #f59e0b, #dc2626);
+                padding: 12px;
+            }
+        </style></head><body>
+            <div class="hero"><h1>Gradient Hero</h1></div>
+            <div class="glow"><p>Radial Accent</p></div>
+        </body></html>
+        """
+    let url = std.url.parse("https://example.org/gradients.html")?
+    let palette = css.Palette.dark()
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, palette)
+    let doc = layout.build_display_doc(dom, styles, url, 800.0)
+    let dl = build_display_list_rich(dom, styles, doc, palette, Map.new(), true)
+
+    assert dl.is_balanced()
+    let saw_linear = false
+    let saw_radial = false
+    for op in dl.ops {
+        match op {
+            .LinearGradientRect { angle_deg, stops, radius, .. } => {
+                if angle_deg == 135.0 && stops.len() == 2 && radius == 12.0 {
+                    saw_linear = true
+                }
+            }
+            .RadialGradientRect { cx_pct, cy_pct, stops, .. } => {
+                if cx_pct == 50.0 && cy_pct == 50.0 && stops.len() == 2 {
+                    saw_radial = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_linear
+    assert saw_radial
+
+    // Verify deterministic JSON serialization of gradient ops
+    let json = dl.to_json()
+    let raw = std.bytes.of_str(json)
+    let cur_j = std.json.Cursor.new(raw.view_of())
+    assert cur_j.field("op_count")?.as_u64()? == dl.ops.len()
+    assert json.contains("\"op\":\"linear_gradient_rect\"")
+    assert json.contains("\"op\":\"radial_gradient_rect\"")
+}
+
+test "full box-shadow (offset-x, offset-y, blur, spread, inset), per-corner radii, outline, and border-style" {
+    let cur = css.Rgba.rgb(40, 60, 80)
+
+    let shadows = parse_box_shadows("4px 8px 16px 2px rgba(0, 0, 0, 0.5), inset 0 2px 4px #ffffff", cur, false)
+    assert shadows.len() == 2
+    assert shadows[0].offset_x == 4.0
+    assert shadows[0].offset_y == 8.0
+    assert shadows[0].blur_radius == 16.0
+    assert shadows[0].spread_radius == 2.0
+    assert !shadows[0].inset
+    assert shadows[1].inset
+    assert shadows[1].offset_y == 2.0
+    assert shadows[1].blur_radius == 4.0
+    assert shadows[1].color == css.Rgba.rgb(255, 255, 255)
+
+    let .Some(cr) = parse_border_radius("12px 6px 18px 2px") else { assert false; return }
+    assert cr.top_left == 12.0
+    assert cr.top_right == 6.0
+    assert cr.bottom_right == 18.0
+    assert cr.bottom_left == 2.0
+    assert !cr.is_uniform()
+    assert cr.max_radius() == 18.0
+
+    let .Some(ol) = parse_outline("2px dashed #3b82f6", cur, false) else { assert false; return }
+    assert ol.width == 2.0
+    assert ol.style == .Dashed
+    assert ol.color == css.Rgba.rgb(0x3b, 0x82, 0xf6)
+
+    let markup = """
+        <!doctype html>
+        <html><head><style>
+            .panel {
+                background: #1e293b;
+                border: 2px dashed #64748b;
+                border-radius: 14px 4px 14px 4px;
+                box-shadow: 6px 10px 18px 2px rgba(0, 0, 0, 0.4), inset 0 1px 3px rgba(255, 255, 255, 0.25);
+                outline: 2px dotted #38bdf8;
+                outline-offset: 4px;
+                padding: 12px;
+            }
+            .no-border {
+                border: 4px hidden #ff0000;
+                padding: 8px;
+            }
+            .per-side-dashed {
+                border-top: 2px dashed #22c55e;
+                padding: 8px;
+            }
+        </style></head><body>
+            <div class="panel"><p>Styled panel</p></div>
+            <div class="no-border"><p>Hidden border</p></div>
+            <div class="per-side-dashed"><p>Top dashed</p></div>
+        </body></html>
+        """
+    let url = std.url.parse("https://example.org/decorations.html")?
+    let palette = css.Palette.dark()
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, palette)
+    let doc = layout.build_display_doc(dom, styles, url, 640.0)
+    let dl = build_display_list_rich(dom, styles, doc, palette, Map.new(), true)
+
+    assert dl.is_balanced()
+
+    let outset_idx: Option<u64> = .None
+    let bg_idx: Option<u64> = .None
+    let inset_idx: Option<u64> = .None
+    let saw_styled_border = false
+    let saw_outline = false
+    let saw_hidden_red_border = false
+    let green_dash_count: u64 = 0
+
+    for i in 0..dl.ops.len() {
+        match dl.ops[i] {
+            .BoxShadow { offset_x, offset_y, blur_radius, spread_radius, inset, .. } => {
+                if !inset && offset_x == 6.0 && offset_y == 10.0 && blur_radius == 18.0 && spread_radius == 2.0 {
+                    outset_idx = .Some(i)
+                } else if inset && offset_y == 1.0 && blur_radius == 3.0 {
+                    inset_idx = .Some(i)
+                }
+            }
+            .FillRect { color, .. } => {
+                if color == css.Rgba.rgb(0x1e, 0x29, 0x3b) {
+                    bg_idx = .Some(i)
+                } else if color == css.Rgba.rgb(0x22, 0xc5, 0x5e) {
+                    green_dash_count += 1
+                }
+            }
+            .StyledBorderRect { radii, style, width, .. } => {
+                if style == .Dashed && width == 2.0 && radii.top_left == 14.0 && radii.top_right == 4.0 {
+                    saw_styled_border = true
+                }
+            }
+            .OutlineRect { width, offset, style, color, .. } => {
+                if width == 2.0 && offset == 4.0 && style == .Dotted && color == css.Rgba.rgb(0x38, 0xbd, 0xf8) {
+                    saw_outline = true
+                }
+            }
+            .BorderRect { color, .. } => {
+                if color == css.Rgba.rgb(255, 0, 0) {
+                    saw_hidden_red_border = true
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let .Some(oi) = outset_idx else { assert false; return }
+    let .Some(bi) = bg_idx else { assert false; return }
+    let .Some(ii) = inset_idx else { assert false; return }
+    assert oi < bi
+    assert bi < ii
+    assert saw_styled_border
+    assert saw_outline
+    assert !saw_hidden_red_border
+    assert green_dash_count >= 2 && green_dash_count <= 64
+
+    let json = dl.to_json()
+    let raw = std.bytes.of_str(json)
+    let cur_j = std.json.Cursor.new(raw.view_of())
+    assert cur_j.field("op_count")?.as_u64()? == dl.ops.len()
+    assert json.contains("\"op\":\"box_shadow\"")
+    assert json.contains("\"op\":\"styled_border_rect\"")
+    assert json.contains("\"op\":\"outline_rect\"")
+}
+
+test "transform PushTransform/PopTransform balances, parses translate/scale, and inverse-maps hit_test_dom_id" {
+    let tf = parse_transform_2d("translate(20px, 10%) scale(2, 0.5)", 200.0, 100.0)
+    assert tf.tx == 20.0
+    assert tf.ty == 10.0
+    assert tf.sx == 2.0
+    assert tf.sy == 0.5
+    assert !tf.is_identity()
+    assert Transform2D.identity().is_identity()
+
+    // Balance check for PushTransform / PopTransform
+    let bg = css.Palette.dark().bg
+    let r = layout.Rect { x: 10.0, y: 10.0, width: 40.0, height: 20.0 }
+    let balanced_tf = DisplayList {
+        viewport_width: 400.0
+        content_height: 300.0
+        background: bg
+        ops: [
+            .PushTransform { tx: 100.0, ty: 50.0, sx: 2.0, sy: 2.0 }
+            .HitRegion { rect: r, dom_id: 77, tag: "button" }
+            .PopTransform
+        ]
+    }
+    assert balanced_tf.is_balanced()
+
+    // Local rect [10..50, 10..30] scaled by 2 and translated by (100, 50) maps to [120..200, 70..110]
+    assert balanced_tf.hit_test_dom_id(150.0, 90.0) == .Some(77)
+    assert balanced_tf.hit_test_dom_id(15.0, 15.0).is_none()
+    assert balanced_tf.hit_test_dom_id(205.0, 90.0).is_none()
+
+    let crossed_tf = DisplayList {
+        viewport_width: 400.0
+        content_height: 300.0
+        background: bg
+        ops: [
+            .PushClip { rect: r, radius: 0.0 }
+            .PushTransform { tx: 10.0, ty: 0.0, sx: 1.0, sy: 1.0 }
+            .PopClip
+            .PopTransform
+        ]
+    }
+    assert !crossed_tf.is_balanced()
+
+    // End-to-end HTML with transform: scale(1.5) emits PushTransform / PopTransform
+    let markup = """
+        <!doctype html>
+        <html><head><style>
+            .scaled { transform: scale(1.5); background: #2563eb; padding: 8px; }
+        </style></head><body>
+            <div class="scaled"><p>Zoomed card</p></div>
+        </body></html>
+        """
+    let url = std.url.parse("https://example.org/tf.html")?
+    let pal = css.Palette.dark()
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, pal)
+    let doc = layout.build_display_doc(dom, styles, url, 600.0)
+    let dl = build_display_list_rich(dom, styles, doc, pal, Map.new(), true)
+    assert dl.is_balanced()
+    let saw_push_tf = false
+    for op in dl.ops {
+        if op is .PushTransform { sx, sy, .. } {
+            if sx == 1.5 && sy == 1.5 { saw_push_tf = true }
+        }
+    }
+    assert saw_push_tf
+    let json = dl.to_json()
+    assert json.contains("\"op\":\"push_transform\"")
+    assert json.contains("\"op\":\"pop_transform\"")
+}
+
+test "opacity 0 and clip zero subtrees skip fast while keeping display list balanced" {
+    let markup = """
+        <!doctype html>
+        <html><head><style>
+            .invisible { opacity: 0; background: #ff0000; padding: 12px; }
+            .clipped-sr { position: absolute; clip: rect(0, 0, 0, 0); background: #00ff00; }
+            .visible { background: #112233; padding: 12px; }
+        </style></head><body>
+            <div class="invisible"><p>Zero opacity text</p></div>
+            <div class="clipped-sr"><p>Clip zero text</p></div>
+            <div class="visible"><p>Visible body text</p></div>
+        </body></html>
+        """
+    let dl = build_for_html(markup, 600.0, css.Palette.dark())?
+    assert dl.is_balanced()
+    let saw_visible = false
+    for op in dl.ops {
+        match op {
+            .Text { text, .. } => {
+                assert !text.contains("Zero opacity")
+                assert !text.contains("Clip zero")
+                if text.contains("Visible body") { saw_visible = true }
+            }
+            .PushOpacity { alpha } => {
+                assert alpha > 0.0
+            }
+            _ => {}
+        }
+    }
+    assert saw_visible
+}
+
+test "table cells paint crisp backgrounds and borders" {
+    let markup = """
+        <!doctype html>
+        <html><head><style>
+            table { border-collapse: collapse; border: 1px solid #334155; }
+            th { background: #1e293b; border: 1px solid #475569; padding: 6px; }
+            td { background: #0f172a; border: 1px solid #334155; padding: 6px; }
+        </style></head><body>
+            <table>
+                <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+                <tbody>
+                    <tr><td>FPS</td><td>60</td></tr>
+                    <tr><td>Ops</td><td>42</td></tr>
+                </tbody>
+            </table>
+        </body></html>
+        """
+    let dl = build_for_html(markup, 600.0, css.Palette.dark())?
+    assert dl.is_balanced()
+    let th_bg_count: u64 = 0
+    let td_bg_count: u64 = 0
+    let cell_borders: u64 = 0
+    for op in dl.ops {
+        match op {
+            .FillRect { color, rect, .. } => {
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    if color == css.Rgba.rgb(0x1e, 0x29, 0x3b) { th_bg_count += 1 }
+                    if color == css.Rgba.rgb(0x0f, 0x17, 0x2a) { td_bg_count += 1 }
+                }
+            }
+            .BorderRect { width, .. } => {
+                if width == 1.0 { cell_borders += 1 }
+            }
+            _ => {}
+        }
+    }
+    assert th_bg_count == 2
+    assert td_bg_count == 4
+    assert cell_borders >= 6
+}
+
+test "rasterize_svg handles em/rem dimensions, percentage sizing, currentColor inheritance, and memory bounds" {
+    // Root `em` dimensions resolve cleanly at default 16px (2em x 1.5em -> 32x24)
+    let em_svg = "<svg width=\"2em\" height=\"1.5em\" viewBox=\"0 0 32 24\"><rect width=\"32\" height=\"24\" fill=\"#22aa44\"/></svg>"
+    let .Some(em_buf) = rasterize_svg(em_svg, 0, 0) else { assert false; return }
+    assert em_buf.width == 32
+    assert em_buf.height == 24
+    let mid_off: u64 = (12 * 32 + 16) * 4
+    assert em_buf.rgba[mid_off + 1] > 150 && em_buf.rgba[mid_off + 3] == 255
+
+    // Percentage dimensions with viewBox scale to requested pixel target
+    let pct_svg = "<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\" fill=\"#3366ff\"/></svg>"
+    let .Some(pct_buf) = rasterize_svg(pct_svg, 48, 48) else { assert false; return }
+    assert pct_buf.width == 48
+    assert pct_buf.height == 48
+    let p_off: u64 = (24 * 48 + 24) * 4
+    assert pct_buf.rgba[p_off + 2] > 240 && pct_buf.rgba[p_off + 3] == 255
+
+    // currentColor inheritance via rasterize_svg_with_color + custom font_size (20px -> 2em = 40px)
+    let cur_svg = "<svg width=\"2em\" height=\"2em\" viewBox=\"0 0 20 20\"><rect width=\"20\" height=\"20\" fill=\"currentColor\"/></svg>"
+    let accent = css.Rgba.rgb(220, 60, 140)
+    let .Some(cc_buf) = rasterize_svg_with_color(cur_svg, 0, 0, accent, 20.0) else { assert false; return }
+    assert cc_buf.width == 40
+    assert cc_buf.height == 40
+    let c_off: u64 = (20 * 40 + 20) * 4
+    assert cc_buf.rgba[c_off] >= 218 && cc_buf.rgba[c_off] <= 222
+    assert cc_buf.rgba[c_off + 1] >= 58 && cc_buf.rgba[c_off + 1] <= 62
+    assert cc_buf.rgba[c_off + 2] >= 138 && cc_buf.rgba[c_off + 2] <= 142
+    assert cc_buf.rgba[c_off + 3] == 255
+
+    // Explicit color attribute on root <svg> overrides inherited currentColor
+    let explicit_svg = "<svg width=\"16\" height=\"16\" color=\"#00cc88\"><rect width=\"16\" height=\"16\" fill=\"currentColor\"/></svg>"
+    let .Some(exp_buf) = rasterize_svg_with_color(explicit_svg, 16, 16, accent, 16.0) else { assert false; return }
+    let e_off: u64 = (8 * 16 + 8) * 4
+    assert exp_buf.rgba[e_off] < 10 && exp_buf.rgba[e_off + 1] > 190 && exp_buf.rgba[e_off + 2] > 120
+
+    // Bounded memory enforcement rejects > 4096px dimension cleanly without panicking
+    assert rasterize_svg(pct_svg, 5000, 5000).is_none()
+}
+
+test "CanvasDrawCmd supports save, restore, transform, globalAlpha, and clearRect with deterministic JSON" {
+    let pal = css.Palette.dark()
+    let r = layout.Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }
+    let cmds: Vec<CanvasDrawCmd> = [
+        .Save
+        .GlobalAlpha { alpha: 0.6 }
+        .Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 12.0, f: 8.0 }
+        .ClearRect { rect: layout.Rect { x: 0.0, y: 0.0, width: 50.0, height: 50.0 } }
+        .FillRect { rect: layout.Rect { x: 4.0, y: 4.0, width: 32.0, height: 24.0 }, color: css.Rgba.rgb(255, 100, 50) }
+        .Restore
+    ]
+    let dl = DisplayList {
+        viewport_width: 200.0
+        content_height: 100.0
+        background: pal.bg
+        ops: [.CanvasDraw { rect: r, dom_id: 9, cmds: move cmds }]
+    }
+    assert dl.is_balanced()
+    let json = dl.to_json()
+    let raw = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let jcmds = cur.field("ops")?.index(0)?.field("cmds")?
+    assert jcmds.index(0)?.field("cmd")?.as_str()? == "save"
+    assert jcmds.index(1)?.field("cmd")?.as_str()? == "global_alpha"
+    assert jcmds.index(1)?.field("alpha")?.as_f64()? > 0.59
+    assert jcmds.index(2)?.field("cmd")?.as_str()? == "transform"
+    assert jcmds.index(2)?.field("e")?.as_f64()? == 12.0
+    assert jcmds.index(3)?.field("cmd")?.as_str()? == "clear_rect"
+    assert jcmds.index(4)?.field("cmd")?.as_str()? == "fill_rect"
+    assert jcmds.index(5)?.field("cmd")?.as_str()? == "restore"
+}
+
+test "build_display_list_into matches build_display_list bit-for-bit on 1500-box DOM" {
+    let pair = build_synthetic_large_doc(400)
+    let doc = move pair.0
+    let pal = pair.1
+    assert doc.blocks.len() >= 1500
+
+    let dl_fresh = build_display_list(doc, pal)
+    assert dl_fresh.is_balanced()
+    assert dl_fresh.ops.len() > 2500
+
+    let dl_reused = DisplayList {
+        viewport_width: 0.0
+        content_height: 0.0
+        background: pal.bg
+        ops: []
+    }
+    build_display_list_into(doc, pal, Map.new(), Map.new(), mut dl_reused)
+    assert dl_reused.is_balanced()
+    assert dl_reused.ops == dl_fresh.ops
+    assert dl_reused.to_json() == dl_fresh.to_json()
+
+    // Second reuse pass overwrites cleanly without leaking prior ops
+    build_display_list_into(doc, pal, Map.new(), Map.new(), mut dl_reused)
+    assert dl_reused.ops.len() == dl_fresh.ops.len()
+    assert dl_reused.is_balanced()
+}
+
+test "property: display lists remain balanced and deterministic across z-index, opacity, overflow, and transform combinations" {
+    let opacities: Vec<str> = ["0", "0.5", "1"]
+    let overflows: Vec<str> = ["visible", "hidden", "scroll"]
+    let z_vals: Vec<str> = ["-2", "0", "3"]
+    let transforms: Vec<str> = ["none", "translate(8px, 4px)", "scale(1.25)"]
+    let pal = css.Palette.dark()
+    let url = std.url.parse("https://example.org/prop.html")?
+
+    for oi in 0..opacities.len() {
+        for ovi in 0..overflows.len() {
+            let z = z_vals[(oi + ovi) % z_vals.len()]
+            let tf = transforms[(oi * 2 + ovi) % transforms.len()]
+            let op_s = opacities[oi]
+            let ov_s = overflows[ovi]
+            let markup = """
+                <!doctype html>
+                <html><head><style>
+                    .outer {
+                        position: relative;
+                        z-index: $z;
+                        opacity: $op_s;
+                        overflow: $ov_s;
+                        transform: $tf;
+                        border: 2px dashed #475569;
+                        border-radius: 10px 4px 10px 4px;
+                        box-shadow: 2px 4px 8px 1px rgba(0, 0, 0, 0.4);
+                        outline: 1px solid #38bdf8;
+                        width: 240px;
+                        height: 60px;
+                        padding: 8px;
+                    }
+                    .inner {
+                        background-image: linear-gradient(90deg, #1d4ed8, #7c3aed);
+                        padding: 6px;
+                    }
+                </style></head><body>
+                    <div class="outer">
+                        <div class="inner"><p>Row A</p><p>Row B</p><p>Row C</p><p>Row D</p></div>
+                    </div>
+                </body></html>
+                """
+            let dom = html.parse_html(markup)
+            let styles = css.resolve_styles(dom, pal)
+            let doc = layout.build_display_doc(dom, styles, url, 640.0)
+            let dl_a = build_display_list_rich(dom, styles, doc, pal, Map.new(), true)
+            let dl_b = build_display_list_rich(dom, styles, doc, pal, Map.new(), true)
+            assert dl_a.is_balanced()
+            assert dl_a.ops == dl_b.ops
+            assert dl_a.to_json() == dl_b.to_json()
+        }
+    }
+}

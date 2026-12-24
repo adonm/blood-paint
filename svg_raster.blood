@@ -8,6 +8,10 @@ pub struct RasterBuffer {
     pub rgba: Vec<u8>
 }
 
+priv const MAX_SVG_MARKUP_BYTES: u64 = 4_194_304
+priv const MAX_SVG_RASTER_DIM: u64 = 4096
+priv const MAX_SVG_RASTER_BYTES: u64 = 67_108_864
+
 priv fn is_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
@@ -52,7 +56,7 @@ priv fn strip_ns_prefix(name: str) -> str {
 priv fn is_valid_svg_markup(s: str) -> bool {
     let b: [u8] = s
     let n = b.len
-    if n < 5 { return false }
+    if n < 5 || n > MAX_SVG_MARKUP_BYTES { return false }
     let i: u64 = 0
     let saw_root = false
     let tag_stack: Vec<str> = []
@@ -163,21 +167,240 @@ priv fn normalize_svg_case(markup: str) -> str {
     if out.contains("preserveaspectratio=") { out = out.replace("preserveaspectratio=", "preserveAspectRatio=") }
     if out.contains("<lineargradient") { out = out.replace("<lineargradient", "<linearGradient") }
     if out.contains("</lineargradient>") { out = out.replace("</lineargradient>", "</linearGradient>") }
+    if out.contains("<radialgradient") { out = out.replace("<radialgradient", "<radialGradient") }
+    if out.contains("</radialgradient>") { out = out.replace("</radialgradient>", "</radialGradient>") }
+    if out.contains("<clippath") { out = out.replace("<clippath", "<clipPath") }
+    if out.contains("</clippath>") { out = out.replace("</clippath>", "</clipPath>") }
     if out.contains("gradientunits=") { out = out.replace("gradientunits=", "gradientUnits=") }
     if out.contains("gradienttransform=") { out = out.replace("gradienttransform=", "gradientTransform=") }
     if out.contains("spreadmethod=") { out = out.replace("spreadmethod=", "spreadMethod=") }
+    if out.contains("clippathunits=") { out = out.replace("clippathunits=", "clipPathUnits=") }
+    if out.contains("patternunits=") { out = out.replace("patternunits=", "patternUnits=") }
+    if out.contains("maskunits=") { out = out.replace("maskunits=", "maskUnits=") }
+    if out.contains("stddeviation=") { out = out.replace("stddeviation=", "stdDeviation=") }
     out
 }
 
-/// Rasterize SVG markup into a straight RGBA8 `RasterBuffer` using pure Blood `svg.render`.
-/// Returns `.None` on empty, malformed, non-SVG, or out-of-range inputs without panicking.
-pub fn rasterize_svg(markup: str, width: u32, height: u32) -> Option<RasterBuffer> {
+priv fn format_svg_px(px: f32) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0
+    let clean = if px == 0.0 { 0.0 } else { px }
+    std.json.put_f32(mut scratch, mut at, clean)
+    out.push_bytes(scratch[0..at])
+    out.push_str("px")
+    out.to_str() ?? "16px"
+}
+
+priv fn resolve_root_em_attr(raw: str, font_size: f32) -> Option<str> {
+    let s = html.ascii_lower(raw.trim())
+    if s.ends_with("rem") && s.len() > 3 {
+        let v: view str = s[0..(s.len() - 3)]
+        if parse_f32_opt(v.to_owned()) is .Some(n) {
+            if n > 0.0 { return .Some(format_svg_px(n * 16.0)) }
+        }
+    } else if s.ends_with("em") && s.len() > 2 {
+        let v: view str = s[0..(s.len() - 2)]
+        if parse_f32_opt(v.to_owned()) is .Some(n) {
+            let fs = if font_size > 0.0 { font_size } else { 16.0 }
+            if n > 0.0 { return .Some(format_svg_px(n * fs)) }
+        }
+    }
+    .None
+}
+
+priv fn format_svg_color_attr(c: css.Rgba) -> str {
+    let out = std.bytes.Bytes.with_capacity(28)
+    out.push_str("rgb(")
+    out.push_u64(c.r.to_u64())
+    out.push_byte(',')
+    out.push_u64(c.g.to_u64())
+    out.push_byte(',')
+    out.push_u64(c.b.to_u64())
+    out.push_byte(')')
+    out.to_str() ?? "rgb(0,0,0)"
+}
+
+/// Preprocess root `<svg ...>` opening tag to resolve `em`/`rem` width/height dimensions
+/// and optionally inject inherited `color="..."` for `currentColor` when the root `<svg>`
+/// does not declare an explicit `color` attribute.
+priv fn preprocess_root_svg_tag(
+    markup: str,
+    current_color: Option<css.Rgba>,
+    font_size: f32,
+) -> str {
+    let b: [u8] = markup
+    let n = b.len
+    // Locate root `<svg` tag opening and its closing `>` / `/>`.
+    let i: u64 = 0
+    let tag_open: Option<u64> = .None
+    let tag_close: Option<u64> = .None
+    let is_self_close = false
+
+    while i < n {
+        if b[i] != '<' { i += 1; continue }
+        if starts_with_bytes_at(b, i, "<!--") {
+            let .Some(end) = find_from_opt(markup, "-->", i + 4) else { return markup.clone() }
+            i = end + 3
+            continue
+        }
+        if starts_with_bytes_at(b, i, "<?") {
+            let .Some(end) = find_from_opt(markup, "?>", i + 2) else { return markup.clone() }
+            i = end + 2
+            continue
+        }
+        if starts_with_bytes_at(b, i, "<!") {
+            let .Some(end) = find_from_opt(markup, ">", i + 2) else { return markup.clone() }
+            i = end + 1
+            continue
+        }
+        let open_pos = i
+        i += 1
+        while i < n && is_xml_name_byte(b[i]) { i += 1 }
+        while i < n {
+            let ch = b[i]
+            if ch == '"' || ch == '\'' {
+                let q = ch
+                i += 1
+                while i < n && b[i] != q { i += 1 }
+                if i < n { i += 1 }
+                continue
+            }
+            if ch == '/' && i + 1 < n && b[i + 1] == '>' {
+                tag_open = .Some(open_pos)
+                tag_close = .Some(i)
+                is_self_close = true
+                break
+            }
+            if ch == '>' {
+                tag_open = .Some(open_pos)
+                tag_close = .Some(i)
+                break
+            }
+            i += 1
+        }
+        break
+    }
+
+    let .Some(open_at) = tag_open else { return markup.clone() }
+    let .Some(close_at) = tag_close else { return markup.clone() }
+
+    // Scan attributes inside [open_at..close_at] to rewrite width/height `em`/`rem` and check `color`.
+    let out = std.bytes.Bytes.with_capacity(n + 48)
+    let prefix_v: view str = markup[0..open_at]
+    out.push_str(prefix_v)
+
+    let pos = open_at
+    // Copy `<svg` (or `<ns:svg`)
+    out.push_byte(b[pos])
+    pos += 1
+    while pos < close_at && is_xml_name_byte(b[pos]) {
+        out.push_byte(b[pos])
+        pos += 1
+    }
+
+    let has_color_attr = false
+    let changed = false
+
+    while pos < close_at {
+        while pos < close_at && is_ws(b[pos]) {
+            out.push_byte(b[pos])
+            pos += 1
+        }
+        if pos >= close_at { break }
+        let name_start = pos
+        while pos < close_at && is_xml_name_byte(b[pos]) { pos += 1 }
+        let name_end = pos
+        let name_v: view str = markup[name_start..name_end]
+        out.push_str(name_v)
+
+        while pos < close_at && is_ws(b[pos]) {
+            out.push_byte(b[pos])
+            pos += 1
+        }
+        if pos >= close_at || b[pos] != '=' { continue }
+        out.push_byte('=')
+        pos += 1
+        while pos < close_at && is_ws(b[pos]) {
+            out.push_byte(b[pos])
+            pos += 1
+        }
+        if pos >= close_at { break }
+        if b[pos] == '"' || b[pos] == '\'' {
+            let quote = b[pos]
+            out.push_byte(quote)
+            pos += 1
+            let val_start = pos
+            while pos < close_at && b[pos] != quote { pos += 1 }
+            let val_end = pos
+            let val_v: view str = markup[val_start..val_end]
+            let attr_lower = html.ascii_lower(name_v.to_owned())
+            if attr_lower == "color" {
+                has_color_attr = true
+                out.push_str(val_v)
+            } else if attr_lower == "width" || attr_lower == "height" {
+                if resolve_root_em_attr(val_v.to_owned(), font_size) is .Some(px_str) {
+                    out.push_str(px_str)
+                    changed = true
+                } else {
+                    out.push_str(val_v)
+                }
+            } else {
+                if attr_lower == "style" && contains_ascii_ci(val_v.to_owned(), "color:") {
+                    has_color_attr = true
+                }
+                out.push_str(val_v)
+            }
+            if pos < close_at {
+                out.push_byte(quote)
+                pos += 1
+            }
+        }
+    }
+
+    if !has_color_attr {
+        if current_color is .Some(cc) {
+            out.push_str(" color=\"")
+            out.push_str(format_svg_color_attr(cc))
+            out.push_byte('"')
+            changed = true
+        }
+    }
+
+    if !changed { return markup.clone() }
+
+    if is_self_close {
+        let tail_v: view str = markup[close_at..n]
+        out.push_str(tail_v)
+    } else {
+        let tail_v: view str = markup[close_at..n]
+        out.push_str(tail_v)
+    }
+    out.to_str() ?? markup.clone()
+}
+
+priv fn rasterize_svg_inner(
+    markup: str,
+    width: u32,
+    height: u32,
+    current_color: Option<css.Rgba>,
+    font_size: f32,
+) -> Option<RasterBuffer> {
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if w64 > MAX_SVG_RASTER_DIM || h64 > MAX_SVG_RASTER_DIM {
+        return .None
+    }
+    if w64 > 0 && h64 > 0 && w64 * h64 * 4 > MAX_SVG_RASTER_BYTES {
+        return .None
+    }
     let trimmed = markup.trim()
     if !is_valid_svg_markup(trimmed) { return .None }
     let normalized = normalize_svg_case(trimmed)
-    let raw = std.bytes.of_str(normalized)
+    let prepared = preprocess_root_svg_tag(normalized, current_color, font_size)
+    let raw = std.bytes.of_str(prepared)
     let surface_opt: Option<svg.Surface> = try {
-        .Some(svg.render(raw.view_of(), width.to_u64(), height.to_u64())?)
+        .Some(svg.render(raw.view_of(), w64, h64)?)
     } catch {
         svg.Error.CanvasTooLarge { .. } => .None
         svg.Error.InvalidDimension => .None
@@ -185,13 +408,30 @@ pub fn rasterize_svg(markup: str, width: u32, height: u32) -> Option<RasterBuffe
     }
     let .Some(surface) = surface_opt else { return .None }
     if surface.width == 0 || surface.height == 0 { return .None }
-    let max_dim = std.u32.MAX.to_u64()
-    if surface.width > max_dim || surface.height > max_dim { return .None }
+    if surface.width > MAX_SVG_RASTER_DIM || surface.height > MAX_SVG_RASTER_DIM { return .None }
     let expected = surface.width * surface.height * 4
-    if surface.pixels.len() != expected { return .None }
+    if expected > MAX_SVG_RASTER_BYTES || surface.pixels.len() != expected { return .None }
     .Some(RasterBuffer {
         width: surface.width.to_u32()
         height: surface.height.to_u32()
         rgba: move surface.pixels
     })
+}
+
+/// Rasterize SVG markup into a straight RGBA8 `RasterBuffer` using pure Blood `svg.render`.
+/// Resolves root `em`/`rem` dimensions (at 16px base), `viewBox`, and percentage sizing with
+/// bounded memory, returning `.None` on empty, malformed, non-SVG, or oversized inputs.
+pub fn rasterize_svg(markup: str, width: u32, height: u32) -> Option<RasterBuffer> {
+    rasterize_svg_inner(markup, width, height, .None, 16.0)
+}
+
+/// Rasterize SVG markup with inherited CSS `currentColor` and `font_size` (for `em` root dimensions).
+pub fn rasterize_svg_with_color(
+    markup: str,
+    width: u32,
+    height: u32,
+    current_color: css.Rgba,
+    font_size: f32,
+) -> Option<RasterBuffer> {
+    rasterize_svg_inner(markup, width, height, .Some(current_color), font_size)
 }
